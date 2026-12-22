@@ -25,6 +25,7 @@ type Client struct {
 	srv  *Server
 	conn net.Conn
 	ip   string
+	key  string // unité de limitation (IPv4, ou /64 en IPv6)
 	host string // hôte masqué (jamais l'IP réelle)
 
 	// Champs partagés : protégés par srv.mu.
@@ -56,9 +57,9 @@ type Client struct {
 	quitMsg   string
 }
 
-func newClient(s *Server, conn net.Conn, ip string) *Client {
+func newClient(s *Server, conn net.Conn, ip, key string) *Client {
 	return &Client{
-		srv: s, conn: conn, ip: ip, host: s.cloak(ip),
+		srv: s, conn: conn, ip: ip, key: key, host: s.cloak(key),
 		channels: map[string]*Channel{}, caps: map[string]bool{},
 		out:    make(chan string, sendQSize),
 		done:   make(chan struct{}),

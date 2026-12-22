@@ -2,6 +2,8 @@ package main
 
 import (
 	"bytes"
+	"crypto/tls"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -17,6 +19,7 @@ type Config struct {
 	CertFile     string `json:"cert_file"`      // certificat PEM (auto-généré s'il n'existe pas)
 	KeyFile      string `json:"key_file"`       // clé privée PEM
 	UsersFile    string `json:"users_file"`     // base des comptes (hash PBKDF2)
+	KlinesFile   string `json:"klines_file"`    // bans d'IP persistés ("" = en mémoire seulement)
 	MOTDFile     string `json:"motd_file"`      // message du jour (optionnel)
 	RequireAuth  bool   `json:"require_auth"`   // refuse les clients non authentifiés
 	MaxClients   int    `json:"max_clients"`    // connexions simultanées maximum
@@ -46,6 +49,7 @@ func DefaultConfig() Config {
 		CertFile:     "zinc.crt",
 		KeyFile:      "zinc.key",
 		UsersFile:    "users.json",
+		KlinesFile:   "klines.json",
 		RequireAuth:  true,
 		MaxClients:   1000,
 		MaxPerIP:     5,
@@ -83,11 +87,48 @@ func LoadConfig(path string) (Config, error) {
 			return cfg, fmt.Errorf("config invalide: default_modes ne peut contenir que i m n R s t")
 		}
 	}
+	if cfg.Name == "" || strings.ContainsAny(cfg.Name, " :!@\r\n\t") {
+		return cfg, fmt.Errorf("config invalide: name doit être un nom d'hôte")
+	}
 	if cfg.ConnectRate < 1 || cfg.HistoryLines < 0 || cfg.HistoryLines > 200 {
 		return cfg, fmt.Errorf("config invalide: connect_rate ou history_lines hors limites")
 	}
-	if cfg.MaxClients < 1 || cfg.MaxPerIP < 1 || cfg.PingInterval < 5 || cfg.RegTimeout < 5 || cfg.AuthMaxFails < 1 {
+	if cfg.MaxClients < 1 || cfg.MaxPerIP < 1 || cfg.MaxChannels < 1 || cfg.PingInterval < 5 || cfg.RegTimeout < 5 || cfg.AuthMaxFails < 1 {
 		return cfg, fmt.Errorf("config invalide: valeurs numériques hors limites")
 	}
 	return cfg, nil
+}
+
+// checkFiles complète "zinc check" : ce que LoadConfig accepte mais qui ne marcherait pas.
+func checkFiles(cfg Config) error {
+	for name, h := range cfg.Opers {
+		if _, _, _, err := parseHash(h); err != nil {
+			return fmt.Errorf("opers: hash invalide pour %q (utilisez zinc hash)", name)
+		}
+	}
+	users, err := LoadUsers(cfg.UsersFile)
+	if err != nil {
+		return err
+	}
+	for fp, acct := range cfg.CertFP {
+		if b, err := hex.DecodeString(fp); err != nil || len(b) != 32 {
+			return fmt.Errorf("certfp: empreinte SHA-256 invalide: %q", fp)
+		}
+		if !users.Exists(acct) {
+			return fmt.Errorf("certfp: compte inconnu: %q", acct)
+		}
+	}
+	if _, err := loadKlines(cfg.KlinesFile); err != nil {
+		return err
+	}
+	if cfg.MOTDFile != "" {
+		if _, err := os.ReadFile(cfg.MOTDFile); err != nil {
+			return err
+		}
+	}
+	if certMissing(cfg) {
+		return nil // sera généré au premier lancement
+	}
+	_, err = tls.LoadX509KeyPair(cfg.CertFile, cfg.KeyFile)
+	return err
 }

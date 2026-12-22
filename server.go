@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"crypto/tls"
 	"encoding/hex"
+	"errors"
 	"net"
 	"os"
 	"strings"
@@ -40,6 +41,7 @@ type Server struct {
 	users    *UserStore
 	throttle *authThrottle
 	tlsCfg   *tls.Config
+	cert     *certStore
 	cloakKey []byte
 	motd     []string
 	created  time.Time
@@ -54,6 +56,8 @@ type Server struct {
 
 	mu       sync.Mutex // protège tout l'état ci-dessous et les champs partagés des clients
 	clients  map[string]*Client
+	conns    map[*Client]struct{} // toutes les connexions, même non enregistrées
+	closing  bool
 	channels map[string]*Channel
 	perIP    map[string]int
 	total    int
@@ -67,7 +71,11 @@ func NewServer(cfg Config) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
-	tlsCfg, err := LoadTLS(cfg)
+	cert, tlsCfg, err := LoadTLS(cfg)
+	if err != nil {
+		return nil, err
+	}
+	klines, err := loadKlines(cfg.KlinesFile)
 	if err != nil {
 		return nil, err
 	}
@@ -79,11 +87,12 @@ func NewServer(cfg Config) (*Server, error) {
 		}
 	}
 	s := &Server{
-		cfg: cfg, users: users, tlsCfg: tlsCfg, cloakKey: key,
+		cfg: cfg, users: users, tlsCfg: tlsCfg, cert: cert, cloakKey: key,
 		throttle: newAuthThrottle(cfg.AuthMaxFails),
 		connRate: newRateLimiter(cfg.ConnectRate),
-		klines:   map[string]string{},
+		klines:   klines,
 		created:  time.Now(),
+		conns:    map[*Client]struct{}{},
 		clients:  map[string]*Client{}, channels: map[string]*Channel{}, perIP: map[string]int{},
 	}
 	s.applyDynamic(cfg)
@@ -105,12 +114,18 @@ func (s *Server) applyDynamic(cfg Config) {
 	}
 }
 
-// Rehash recharge comptes, opérateurs, empreintes, MOTD et historique.
+// Rehash recharge comptes, certificat, opérateurs, empreintes, MOTD et historique.
+// Les sessions dont le compte a été supprimé sont coupées.
 func (s *Server) Rehash() error {
 	if err := s.users.Reload(); err != nil {
 		return err
 	}
+	if err := s.cert.Reload(); err != nil {
+		return err // l'ancien certificat reste en service
+	}
+	s.mu.Lock()
 	cfg := s.cfg
+	s.mu.Unlock()
 	if s.cfgPath != "" {
 		var err error
 		if cfg, err = LoadConfig(s.cfgPath); err != nil {
@@ -120,6 +135,11 @@ func (s *Server) Rehash() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.applyDynamic(cfg)
+	for c := range s.conns {
+		if c.account != "" && !s.users.Exists(c.account) {
+			c.shutdown("Account removed")
+		}
+	}
 	return nil
 }
 
@@ -146,49 +166,75 @@ func (s *Server) Serve() {
 	for {
 		conn, err := s.ln.Accept()
 		if err != nil {
-			if ne, ok := err.(net.Error); ok && ne.Timeout() {
-				continue
+			if errors.Is(err, net.ErrClosed) {
+				return
 			}
+			// Erreur passagère (ex. plus de descripteurs) : le serveur doit y survivre.
+			logf("accept: %v", err)
+			time.Sleep(100 * time.Millisecond)
+			continue
+		}
+		s.mu.Lock()
+		if s.closing {
+			s.mu.Unlock()
+			conn.Close()
 			return
 		}
 		s.wg.Add(1)
+		s.mu.Unlock()
 		go s.handleConn(conn)
 	}
 }
 
+// Close prévient tous les clients puis attend la fin des connexions ; celles qui
+// traînent (client figé, handshake inachevé) sont coupées après closeGrace.
 func (s *Server) Close() {
 	s.ln.Close()
 	s.mu.Lock()
-	for _, c := range s.clients {
+	s.closing = true
+	for c := range s.conns {
 		c.shutdown("Server shutting down")
 	}
 	s.mu.Unlock()
+	force := time.AfterFunc(closeGrace, func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		for c := range s.conns {
+			c.conn.(*tls.Conn).NetConn().Close()
+		}
+	})
+	defer force.Stop()
 	s.wg.Wait()
 }
+
+const closeGrace = 2 * time.Second
 
 func (s *Server) handleConn(conn net.Conn) {
 	defer s.wg.Done()
 	ip, _, _ := net.SplitHostPort(conn.RemoteAddr().String())
+	ip = normalizeIP(ip)
+	key := limitKey(ip)
+	c := newClient(s, conn, ip, key)
 	s.mu.Lock()
-	banned := s.klined(ip)
-	if banned || s.total >= s.cfg.MaxClients || s.perIP[ip] >= s.cfg.MaxPerIP || !s.connRate.Allow(ip) {
+	if s.closing || s.klined(ip, c.host) || s.total >= s.cfg.MaxClients || s.perIP[key] >= s.cfg.MaxPerIP || !s.connRate.Allow(key) {
 		s.mu.Unlock()
 		conn.Close()
 		return
 	}
 	s.total++
-	s.perIP[ip]++
+	s.perIP[key]++
+	s.conns[c] = struct{}{}
 	s.mu.Unlock()
 	defer func() {
 		s.mu.Lock()
 		s.total--
-		if s.perIP[ip]--; s.perIP[ip] <= 0 {
-			delete(s.perIP, ip)
+		delete(s.conns, c)
+		if s.perIP[key]--; s.perIP[key] <= 0 {
+			delete(s.perIP, key)
 		}
 		s.mu.Unlock()
 	}()
 
-	c := newClient(s, conn, ip)
 	go c.writeLoop()
 	c.readLoop()
 }
@@ -229,16 +275,6 @@ func (s *Server) dropIfEmpty(key string, ch *Channel) {
 	if len(ch.members) == 0 {
 		delete(s.channels, key)
 	}
-}
-
-// klined indique si l'IP correspond à un K-line. s.mu tenu.
-func (s *Server) klined(ip string) bool {
-	for pat := range s.klines {
-		if wildMatch(pat, ip) {
-			return true
-		}
-	}
-	return false
 }
 
 func (ch *Channel) addHistory(n int, line string) {

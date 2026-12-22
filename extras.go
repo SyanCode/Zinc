@@ -1,13 +1,12 @@
 package main
 
 import (
-	"os"
 	"sort"
 	"strings"
 	"time"
 )
 
-const version = "1.1.0"
+const version = "1.2.0"
 
 // ---------- Opérateurs ----------
 
@@ -16,7 +15,7 @@ func (s *Server) cmdOper(c *Client, m *Message) {
 	s.mu.Lock()
 	stored, ok := s.opers[name]
 	s.mu.Unlock()
-	if s.throttle.Locked(c.ip) || len(pw) > 256 {
+	if s.throttle.Locked(c.key) || len(pw) > maxPasswordLen {
 		c.numeric("491", "No O-lines for your host")
 		return
 	}
@@ -24,7 +23,7 @@ func (s *Server) cmdOper(c *Client, m *Message) {
 		stored = ""
 	}
 	if !s.users.VerifyHash(pw, stored) {
-		s.throttle.Fail(c.ip)
+		s.throttle.Fail(c.key)
 		logf("OPER échoué: %q depuis %s", name, c.host)
 		c.numeric("464", "Password incorrect")
 		return
@@ -82,7 +81,7 @@ func (s *Server) cmdDie(c *Client, m *Message) {
 		return
 	}
 	logf("DIE par %s", c.nick)
-	go func() { s.Close(); os.Exit(0) }()
+	go s.Close() // Serve rend la main et le processus se termine
 }
 
 func (s *Server) cmdWallops(c *Client, m *Message) {
@@ -96,21 +95,35 @@ func (s *Server) cmdWallops(c *Client, m *Message) {
 	}
 }
 
-// cmdKline : KLINE <motif-ip> [raison] — bannit une IP (jokers * ?) et déconnecte les clients concernés.
+// cmdKline : KLINE [motif [raison]] — sans argument, liste les bans ; sinon bannit une IP
+// (jokers * ?), une plage CIDR ou un hôte masqué, et déconnecte les clients concernés.
 func (s *Server) cmdKline(c *Client, m *Message) {
 	if !c.needOper() {
 		return
 	}
+	if len(m.Params) == 0 {
+		pats := make([]string, 0, len(s.klines))
+		for p := range s.klines {
+			pats = append(pats, p)
+		}
+		sort.Strings(pats)
+		for _, p := range pats {
+			c.numeric("216", "K", p, s.klines[p])
+		}
+		c.numeric("219", "K", "End of K-Line list")
+		return
+	}
 	pat := truncate(m.Param(0), 64)
-	if strings.Trim(pat, "*?.:") == "" {
-		c.numeric("461", "KLINE", "Refusing a pattern that matches everyone")
+	if err := checkKline(pat); err != nil {
+		c.numeric("461", "KLINE", err.Error())
 		return
 	}
 	reason := truncate(m.Param(1), 100)
 	s.klines[pat] = reason
+	s.saveKlines(c)
 	logf("KLINE %s par %s (%s)", pat, c.nick, reason)
-	for _, t := range s.clients {
-		if wildMatch(pat, t.ip) && t != c {
+	for t := range s.conns {
+		if t != c && klineMatch(pat, t.ip, t.host) {
 			t.shutdown("K-Lined: " + reason)
 		}
 	}
@@ -126,6 +139,7 @@ func (s *Server) cmdUnkline(c *Client, m *Message) {
 		return
 	}
 	delete(s.klines, m.Param(0))
+	s.saveKlines(c)
 	logf("UNKLINE %s par %s", m.Param(0), c.nick)
 	c.send(":%s NOTICE %s :K-Line retiré pour %s", s.cfg.Name, c.nick, m.Param(0))
 }
@@ -221,12 +235,16 @@ func (s *Server) cmdPasswd(c *Client, m *Message) {
 		note("Vous devez être connecté à un compte")
 		return
 	}
-	if s.throttle.Locked(c.ip) || !s.users.Verify(acct, m.Param(0)) {
-		s.throttle.Fail(c.ip)
+	if len(m.Params) > 2 {
+		note("Usage : PASSWD <ancien> :<nouveau> (le « : » permet les espaces)")
+		return
+	}
+	if s.throttle.Locked(c.key) || !s.users.Verify(acct, m.Param(0)) {
+		s.throttle.Fail(c.key)
 		note("Mot de passe actuel incorrect")
 		return
 	}
-	if err := s.users.Set(acct, m.Param(1)); err != nil {
+	if err := s.users.Change(acct, m.Param(1)); err != nil {
 		note("Échec: " + err.Error())
 		return
 	}

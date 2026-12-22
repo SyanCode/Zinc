@@ -20,6 +20,7 @@ import (
 const (
 	maxPbkdf2Iter  = 10_000_000
 	minPasswordLen = 10
+	maxPasswordLen = 256
 )
 
 var b64 = base64.RawStdEncoding
@@ -44,26 +45,33 @@ func hashWith(pw string, salt []byte, iter int) (string, error) {
 	return fmt.Sprintf("pbkdf2-sha256$%d$%s$%s", iter, b64.EncodeToString(salt), b64.EncodeToString(dk)), nil
 }
 
-// verifyHash compare en temps constant.
-func verifyHash(pw, stored string) bool {
+// parseHash décompose un hash stocké.
+func parseHash(stored string) (iter int, salt, key []byte, err error) {
+	bad := errors.New("hash invalide")
 	parts := strings.Split(stored, "$")
 	if len(parts) != 4 || parts[0] != "pbkdf2-sha256" {
-		return false
+		return 0, nil, nil, bad
 	}
-	iter, err := strconv.Atoi(parts[1])
+	iter, err = strconv.Atoi(parts[1])
 	if err != nil || iter < 1 || iter > maxPbkdf2Iter {
-		return false
+		return 0, nil, nil, bad
 	}
 	salt, err1 := b64.DecodeString(parts[2])
-	want, err2 := b64.DecodeString(parts[3])
-	if err1 != nil || err2 != nil {
-		return false
+	key, err2 := b64.DecodeString(parts[3])
+	if err1 != nil || err2 != nil || len(key) < 16 { // une clé vide accepterait tout
+		return 0, nil, nil, bad
 	}
-	got, err := pbkdf2.Key(sha256.New, pw, salt, iter, len(want))
+	return iter, salt, key, nil
+}
+
+// verifyHash compare en temps constant.
+func verifyHash(pw, stored string) bool {
+	iter, salt, want, err := parseHash(stored)
 	if err != nil {
 		return false
 	}
-	return subtle.ConstantTimeCompare(got, want) == 1
+	got, err := pbkdf2.Key(sha256.New, pw, salt, iter, len(want))
+	return err == nil && subtle.ConstantTimeCompare(got, want) == 1
 }
 
 // UserStore est la base des comptes, persistée en JSON (0600).
@@ -86,6 +94,13 @@ func LoadUsers(path string) (*UserStore, error) {
 
 // Reload relit le fichier (appelé sur SIGHUP).
 func (u *UserStore) Reload() error {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	return u.reload()
+}
+
+// reload : u.mu tenu. Un fichier absent laisse la base inchangée.
+func (u *UserStore) reload() error {
 	data, err := os.ReadFile(u.path)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
@@ -97,9 +112,10 @@ func (u *UserStore) Reload() error {
 	if err := json.Unmarshal(data, &m); err != nil {
 		return fmt.Errorf("%s: %w", u.path, err)
 	}
-	u.mu.Lock()
+	if m == nil { // fichier contenant "null"
+		m = map[string]string{}
+	}
 	u.users = m
-	u.mu.Unlock()
 	return nil
 }
 
@@ -145,12 +161,21 @@ func (u *UserStore) VerifyHash(pw, stored string) bool {
 	return verifyHash(pw, stored)
 }
 
-func (u *UserStore) Set(name, pw string) error {
+// Set crée un compte ou change son mot de passe.
+func (u *UserStore) Set(name, pw string) error { return u.set(name, pw, false) }
+
+// Change change le mot de passe d'un compte qui doit toujours exister.
+func (u *UserStore) Change(name, pw string) error { return u.set(name, pw, true) }
+
+func (u *UserStore) set(name, pw string, mustExist bool) error {
 	if !validNick(name) {
 		return errors.New("nom de compte invalide")
 	}
 	if len(pw) < minPasswordLen {
 		return fmt.Errorf("mot de passe trop court (minimum %d caractères)", minPasswordLen)
+	}
+	if len(pw) > maxPasswordLen { // Verify les refuserait : le compte serait inutilisable
+		return fmt.Errorf("mot de passe trop long (maximum %d octets)", maxPasswordLen)
 	}
 	h, err := HashPassword(pw)
 	if err != nil {
@@ -158,6 +183,13 @@ func (u *UserStore) Set(name, pw string) error {
 	}
 	u.mu.Lock()
 	defer u.mu.Unlock()
+	// La base a pu être modifiée par un autre processus (zinc useradd/userdel).
+	if err := u.reload(); err != nil {
+		return err
+	}
+	if _, ok := u.users[fold(name)]; mustExist && !ok {
+		return errors.New("compte inconnu")
+	}
 	u.users[fold(name)] = h
 	return u.save()
 }
@@ -165,6 +197,9 @@ func (u *UserStore) Set(name, pw string) error {
 func (u *UserStore) Delete(name string) error {
 	u.mu.Lock()
 	defer u.mu.Unlock()
+	if err := u.reload(); err != nil {
+		return err
+	}
 	if _, ok := u.users[fold(name)]; !ok {
 		return errors.New("compte inconnu")
 	}
@@ -172,18 +207,24 @@ func (u *UserStore) Delete(name string) error {
 	return u.save()
 }
 
-// save écrit atomiquement (fichier temporaire 0600 puis rename).
-func (u *UserStore) save() error {
-	data, err := json.MarshalIndent(u.users, "", "  ")
+func (u *UserStore) save() error { return writeJSON(u.path, u.users) }
+
+// writeJSON écrit atomiquement (fichier temporaire 0600 puis rename).
+func writeJSON(path string, v any) error {
+	data, err := json.MarshalIndent(v, "", "  ")
 	if err != nil {
 		return err
 	}
-	tmp, err := os.CreateTemp(filepath.Dir(u.path), ".users-*")
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".zinc-*")
 	if err != nil {
 		return err
 	}
 	defer os.Remove(tmp.Name())
 	if err := tmp.Chmod(0o600); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := keepOwner(tmp, path); err != nil {
 		tmp.Close()
 		return err
 	}
@@ -194,7 +235,7 @@ func (u *UserStore) save() error {
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	return os.Rename(tmp.Name(), u.path)
+	return os.Rename(tmp.Name(), path)
 }
 
 // rateLimiter limite le nombre d'événements par IP sur une fenêtre d'une minute.
@@ -231,7 +272,8 @@ func (r *rateLimiter) Allow(ip string) bool {
 	return true
 }
 
-// authThrottle bloque temporairement les IP qui accumulent les échecs.
+// authThrottle bloque temporairement les IP qui accumulent les échecs. Une réussite
+// n'efface rien : sinon, un compte valide suffirait pour attaquer les autres sans limite.
 type authThrottle struct {
 	mu   sync.Mutex
 	max  int
@@ -280,10 +322,4 @@ func (t *authThrottle) Fail(ip string) {
 	if r.n >= t.max {
 		r.until = now.Add(failLock)
 	}
-}
-
-func (t *authThrottle) Success(ip string) {
-	t.mu.Lock()
-	delete(t.recs, ip)
-	t.mu.Unlock()
 }

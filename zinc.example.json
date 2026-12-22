@@ -5,6 +5,7 @@
   "cert_file": "fullchain.pem",
   "key_file": "privkey.pem",
   "users_file": "users.json",
+  "klines_file": "klines.json",
   "motd_file": "motd.txt",
   "log_file": "zinc.log",
 

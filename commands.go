@@ -47,7 +47,7 @@ func init() {
 		"REHASH":       {(*Server).cmdRehash, false, true, 0},
 		"DIE":          {(*Server).cmdDie, false, false, 0},
 		"WALLOPS":      {(*Server).cmdWallops, false, false, 1},
-		"KLINE":        {(*Server).cmdKline, false, false, 1},
+		"KLINE":        {(*Server).cmdKline, false, false, 0},
 		"UNKLINE":      {(*Server).cmdUnkline, false, false, 1},
 		"LUSERS":       {(*Server).cmdLusers, false, false, 0},
 		"VERSION":      {(*Server).cmdVersion, false, false, 0},
@@ -90,7 +90,11 @@ func (s *Server) cmdCap(c *Client, m *Message) {
 	switch strings.ToUpper(m.Param(0)) {
 	case "LS":
 		c.capNegotiating = !c.registered
-		c.send(":%s CAP %s LS :sasl=PLAIN,EXTERNAL %s", s.cfg.Name, c.nickOr(), strings.Join(supportedCaps, " "))
+		sasl := "sasl"
+		if v, _ := strconv.Atoi(m.Param(1)); v >= 302 { // les valeurs n'existent que depuis CAP 302
+			sasl = "sasl=PLAIN,EXTERNAL"
+		}
+		c.send(":%s CAP %s LS :%s %s", s.cfg.Name, c.nickOr(), sasl, strings.Join(supportedCaps, " "))
 	case "LIST":
 		var on []string
 		for k, v := range c.caps {
@@ -101,6 +105,7 @@ func (s *Server) cmdCap(c *Client, m *Message) {
 		sort.Strings(on)
 		c.send(":%s CAP %s LIST :%s", s.cfg.Name, c.nickOr(), strings.Join(on, " "))
 	case "REQ":
+		c.capNegotiating = !c.registered
 		reqs := strings.Fields(m.Param(1))
 		ok := len(reqs) > 0
 		for _, r := range reqs {
@@ -234,16 +239,15 @@ func (s *Server) cmdAuthenticate(c *Client, m *Message) {
 
 // authenticate vérifie hors verrou (PBKDF2 est lent) puis fixe le compte.
 func (s *Server) authenticate(c *Client, acct, pw string, ok, fail func()) {
-	if s.throttle.Locked(c.ip) {
+	if s.throttle.Locked(c.key) {
 		fail()
 		return
 	}
-	if len(acct) > maxNickLen || len(pw) > 256 || !s.users.Verify(acct, pw) {
-		s.throttle.Fail(c.ip)
+	if len(acct) > maxNickLen || len(pw) > maxPasswordLen || !s.users.Verify(acct, pw) {
+		s.throttle.Fail(c.key)
 		fail()
 		return
 	}
-	s.throttle.Success(c.ip)
 	s.mu.Lock()
 	c.account = fold(acct)
 	s.mu.Unlock()
@@ -255,6 +259,13 @@ func (s *Server) cmdNick(c *Client, m *Message) {
 	if !validNick(nick) {
 		c.numeric("432", nick, "Erroneous nickname")
 		return
+	}
+	if o, taken := s.clients[fold(nick)]; taken && o != c {
+		// Une connexion non authentifiée ne peut pas bloquer le pseudo d'un compte.
+		if !o.registered && o.account != fold(nick) && c.account == fold(nick) {
+			o.shutdown("Nickname reclaimed by its owner")
+			delete(s.clients, fold(nick))
+		}
 	}
 	if o, taken := s.clients[fold(nick)]; taken && o != c {
 		c.numeric("433", nick, "Nickname is already in use")
@@ -309,7 +320,9 @@ func (s *Server) tryRegister(c *Client) {
 	}
 	if s.users.Exists(c.nick) && c.account != fold(c.nick) {
 		c.numeric("433", c.nick, "Nickname belongs to a registered account")
-		delete(s.clients, fold(c.nick))
+		if s.clients[fold(c.nick)] == c {
+			delete(s.clients, fold(c.nick))
+		}
 		c.nick, c.gotNick = "", false
 		return
 	}
@@ -320,7 +333,7 @@ func (s *Server) tryRegister(c *Client) {
 	c.numeric("004", s.cfg.Name, "zinc-"+version, "o", "bimnRstklov")
 	c.numeric("005", "CHANTYPES=#", "PREFIX=(ov)@+", "CHANMODES=b,k,l,imnRst",
 		"NICKLEN="+itoa(maxNickLen), "CHANNELLEN="+itoa(maxChanLen), "TOPICLEN="+itoa(maxTopicLen),
-		"NETWORK="+s.cfg.Network, "CASEMAPPING=rfc1459", "are supported by this server")
+		"NETWORK="+strings.ReplaceAll(s.cfg.Network, " ", "\\x20"), "CASEMAPPING=rfc1459", "are supported by this server")
 	s.cmdLusers(c, nil)
 	s.sendMOTD(c)
 }
@@ -751,7 +764,9 @@ func (s *Server) cmdInvite(c *Client, m *Message) {
 	case ch.members[t] != nil:
 		c.numeric("443", t.nick, ch.name, "is already on channel")
 	default:
-		ch.invites[t] = true
+		if mem.op { // seule l'invitation d'un opérateur lève +i et les bans
+			ch.invites[t] = true
+		}
 		c.numeric("341", t.nick, ch.name)
 		t.send(":%s INVITE %s %s", c.prefix(), t.nick, ch.name)
 	}
@@ -866,6 +881,9 @@ func (s *Server) cmdMode(c *Client, m *Message) {
 				c.numeric("368", ch.name, "End of channel ban list")
 				continue
 			}
+			if mask == "" || strings.ContainsAny(mask, " ") || mask[0] == ':' {
+				continue
+			}
 			mask = normalizeMask(mask)
 			idx := -1
 			for i, b := range ch.bans {
@@ -890,12 +908,13 @@ func (s *Server) cmdMode(c *Client, m *Message) {
 		case 'k':
 			if add {
 				k, ok := next()
-				if !ok || len(k) > maxKeyLen || strings.Contains(k, ",") {
+				if !ok || k == "" || k[0] == ':' || len(k) > maxKeyLen || strings.ContainsAny(k, ", ") {
 					continue
 				}
 				ch.key = k
 				emit(true, 'k', k)
 			} else {
+				next() // "-k clé" : la clé est consommée, pas prise pour l'argument suivant
 				ch.key = ""
 				emit(false, 'k', "*")
 			}
@@ -907,7 +926,7 @@ func (s *Server) cmdMode(c *Client, m *Message) {
 					continue
 				}
 				ch.limit = n
-				emit(true, 'l', a)
+				emit(true, 'l', itoa(n))
 			} else {
 				ch.limit = 0
 				emit(false, 'l', "")
@@ -930,6 +949,6 @@ func (s *Server) cmdMode(c *Client, m *Message) {
 		}
 	}
 	if modes.Len() > 0 {
-		ch.broadcast(nil, ":%s MODE %s %s %s", c.prefix(), ch.name, modes.String(), strings.Join(args, " "))
+		ch.broadcast(nil, ":%s MODE %s %s", c.prefix(), ch.name, strings.Join(append([]string{modes.String()}, args...), " "))
 	}
 }

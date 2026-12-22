@@ -2,3 +2,4 @@ zinc
 *.crt
 *.key
 users.json
+klines.json

@@ -55,6 +55,9 @@ func main() {
 	case "serve":
 		serve(cfg, *cfgPath)
 	case "check":
+		if err := checkFiles(cfg); err != nil {
+			log.Fatal(err)
+		}
 		fmt.Println("configuration valide")
 	case "users":
 		users, err := LoadUsers(cfg.UsersFile)
@@ -141,9 +144,9 @@ func serve(cfg Config, cfgPath string) {
 				continue
 			}
 			logf("arrêt")
-			s.Close()
-			os.Exit(0)
+			go s.Close()
 		}
 	}()
 	s.Serve()
+	s.Close() // attend que les clients aient été prévenus
 }
