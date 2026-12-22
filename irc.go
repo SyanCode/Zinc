@@ -29,6 +29,8 @@ func fold(s string) string {
 			return '}'
 		case r == '\\':
 			return '|'
+		case r == '~':
+			return '^'
 		}
 		return r
 	}, s)

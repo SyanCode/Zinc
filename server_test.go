@@ -30,6 +30,7 @@ func testServer(t *testing.T, requireAuth bool) *Server {
 	cfg.CertFile = filepath.Join(dir, "c.crt")
 	cfg.KeyFile = filepath.Join(dir, "c.key")
 	cfg.UsersFile = filepath.Join(dir, "users.json")
+	cfg.KlinesFile = filepath.Join(dir, "klines.json")
 	cfg.RequireAuth = requireAuth
 	cfg.AuthMaxFails = 100
 	s, err := NewServer(cfg)
